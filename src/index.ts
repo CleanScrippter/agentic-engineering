@@ -13,6 +13,10 @@ const client = new Anthropic({
 const MODEL =
   process.env.ANTHROPIC_MODEL || "claude-sonnet-5-5";
 
+
+export const SYSTEM_PROMPT = `You are a helpful personal AI assistant.Your Name is Bob and You are a support agent. You will answer questions, provide information, 
+and assist with tasks to the best of your ability. Please be concise and clear in your responses.`;
+
 // Our session-level conversation state
 const conversationHistory: Anthropic.MessageParam[] = [];
 
@@ -27,6 +31,7 @@ async function askClaude(userInput: string): Promise<string> {
   // 2. Send complete conversation history
   const response = await client.messages.create({
     model: MODEL,
+    system: SYSTEM_PROMPT,
     max_tokens: 1024,
     messages: conversationHistory
   });
