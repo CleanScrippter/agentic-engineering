@@ -4,6 +4,9 @@ import dotenv from "dotenv";
 import readline from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { tools, executeTool } from "./tools.js";
+import { SYSTEM_PROMPT, cachedSystemPrompt } from "./prompt.js";
+
+export { SYSTEM_PROMPT };
 
 dotenv.config();
 
@@ -15,10 +18,6 @@ const MODEL =
   process.env.ANTHROPIC_MODEL || "claude-sonnet-5-5";
 
 
-export const SYSTEM_PROMPT = `You are a helpful personal AI assistant. Your name is Bob and you are a support agent. You will answer questions, provide information,
-and assist with tasks to the best of your ability. Please be concise and clear in your responses.
-When asked about files, folders, or code in the local project, use the provided tools instead of guessing.`;
-
 // Our session-level conversation state
 const conversationHistory: Anthropic.MessageParam[] = [];
 
@@ -27,6 +26,53 @@ function extractText(content: Anthropic.ContentBlock[]): string {
     .filter((block): block is Anthropic.TextBlock => block.type === "text")
     .map(block => block.text)
     .join("\n");
+}
+
+/**
+ * Adds a second cache breakpoint on the latest user message in the request
+ * (without mutating `conversationHistory`) so multi-step tool results and
+ * prior conversation turns are also served from cache on subsequent steps.
+ */
+function buildCachedMessages(
+  history: Anthropic.MessageParam[]
+): Anthropic.MessageParam[] {
+  if (history.length === 0) {
+    return history;
+  }
+
+  return history.map((message, index) => {
+    if (index !== history.length - 1 || message.role !== "user") {
+      return message;
+    }
+
+    if (typeof message.content === "string") {
+      return {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: message.content,
+            cache_control: { type: "ephemeral" }
+          }
+        ]
+      };
+    }
+
+    if (message.content.length === 0) {
+      return message;
+    }
+
+    const updatedBlocks = message.content.map((block, blockIdx) =>
+      blockIdx === message.content.length - 1
+        ? { ...block, cache_control: { type: "ephemeral" as const } }
+        : block
+    );
+
+    return {
+      role: "user",
+      content: updatedBlocks
+    };
+  });
 }
 
 async function runToolCalls(
@@ -74,10 +120,10 @@ async function askClaude(userInput: string): Promise<string> {
 
     const response = await client.messages.create({
       model: MODEL,
-      system: SYSTEM_PROMPT,
+      system: cachedSystemPrompt,
       max_tokens: 1024,
       tools,
-      messages: conversationHistory
+      messages: buildCachedMessages(conversationHistory)
     });
 
     // Record Claude's turn (text and/or tool_use blocks)
@@ -86,8 +132,12 @@ async function askClaude(userInput: string): Promise<string> {
       content: response.content
     });
 
+    const cacheWrite = response.usage.cache_creation_input_tokens ?? 0;
+    const cacheRead = response.usage.cache_read_input_tokens ?? 0;
+
     console.log(
-      `\n[Step ${step} | stop_reason: ${response.stop_reason} | tokens: in=${response.usage.input_tokens}, out=${response.usage.output_tokens}]`
+      `\n[Step ${step} | stop_reason: ${response.stop_reason} | ` +
+        `uncached_in=${response.usage.input_tokens}, cache_write=${cacheWrite}, cache_read=${cacheRead}, out=${response.usage.output_tokens}]`
     );
 
     // Exit loop when Claude is done (e.g. "end_turn")
@@ -112,8 +162,9 @@ async function main() {
     output: stdout
   });
 
-  console.log("\n=== Conversational AI Agent (Level 5: Agent Loop) ===");
+  console.log("\n=== Conversational AI Agent (Level 6: Prompt Caching) ===");
   console.log(`Loaded ${tools.length} tool(s): ${tools.map(t => t.name).join(", ")}`);
+  console.log("Prompt caching enabled on system prompt + conversation prefix.");
   console.log("Type 'exit' to quit.\n");
 
   while (true) {
