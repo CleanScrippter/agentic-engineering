@@ -3,7 +3,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import dotenv from "dotenv";
 import readline from "node:readline/promises";
 import { stdin, stdout } from "node:process";
-import { tools } from "./tools.js";
+import { tools, executeTool } from "./tools.js";
 
 dotenv.config();
 
@@ -22,6 +22,13 @@ When asked about files, folders, or code in the local project, use the provided 
 // Our session-level conversation state
 const conversationHistory: Anthropic.MessageParam[] = [];
 
+function extractText(content: Anthropic.ContentBlock[]): string {
+  return content
+    .filter((block): block is Anthropic.TextBlock => block.type === "text")
+    .map(block => block.text)
+    .join("\n");
+}
+
 async function askClaude(userInput: string): Promise<string> {
 
   // 1. Add new user message to history
@@ -39,52 +46,91 @@ async function askClaude(userInput: string): Promise<string> {
     messages: conversationHistory
   });
 
-  // 3. Inspect why Claude stopped ("end_turn" vs "tool_use")
   console.log(`\n[stop_reason: ${response.stop_reason}]`);
 
+  // 3. If Claude requested tools, execute them and send tool_result back (single round)
   if (response.stop_reason === "tool_use") {
+    // Save Claude's assistant turn (including its tool_use blocks) to history
+    conversationHistory.push({
+      role: "assistant",
+      content: response.content
+    });
+
     const toolUseBlocks = response.content.filter(
       (block): block is Anthropic.ToolUseBlock => block.type === "tool_use"
     );
 
+    const toolResults: Anthropic.ToolResultBlockParam[] = [];
+
     for (const toolCall of toolUseBlocks) {
-      console.log("[Tool Requested by Claude]");
-      console.log(`  id:    ${toolCall.id}`);
-      console.log(`  name:  ${toolCall.name}`);
-      console.log(`  input: ${JSON.stringify(toolCall.input)}`);
+      console.log(`[Executing Tool] ${toolCall.name}(${JSON.stringify(toolCall.input)})`);
+
+      const result = await executeTool(toolCall.name, toolCall.input);
+      const preview =
+        result.content.length > 160
+          ? `${result.content.slice(0, 160)}...`
+          : result.content;
+      console.log(`[Tool Result] is_error=${Boolean(result.is_error)} -> ${preview}`);
+
+      toolResults.push({
+        type: "tool_result",
+        tool_use_id: toolCall.id,
+        content: result.content,
+        ...(result.is_error ? { is_error: true } : {})
+      });
     }
 
-    // Level 3 stops at tool selection so learners see the model only *requests* a tool.
-    // Pop this user turn so conversationHistory stays valid without an orphaned tool_use block
-    // (Anthropic requires a matching tool_result after every tool_use — we add that in Level 4).
-    conversationHistory.pop();
+    // Send tool results back to Claude as a user message
+    conversationHistory.push({
+      role: "user",
+      content: toolResults
+    });
 
-    const textBlock = response.content.find(
-      (block): block is Anthropic.TextBlock => block.type === "text"
-    );
+    // 4. Ask Claude to produce a final answer grounded in the tool output
+    const followUp = await client.messages.create({
+      model: MODEL,
+      system: SYSTEM_PROMPT,
+      max_tokens: 1024,
+      tools,
+      messages: conversationHistory
+    });
 
-    const requestedNames = toolUseBlocks.map(t => t.name).join(", ");
-    return (
-      (textBlock ? `${textBlock.text}\n\n` : "") +
-      `[Level 3 Demo] Claude decided to use tool(s): ${requestedNames}. Execution is added in Level 4.`
-    );
+    console.log(`[follow-up stop_reason: ${followUp.stop_reason}]`);
+
+    // If Claude wants to chain *another* tool call, we hit Level 4's single-turn boundary!
+    if (followUp.stop_reason === "tool_use") {
+      const nextTools = followUp.content
+        .filter((b): b is Anthropic.ToolUseBlock => b.type === "tool_use")
+        .map(b => b.name)
+        .join(", ");
+
+      const limitMessage =
+        `[Level 4 Limit] Claude wants to call another tool (${nextTools}) based on the first result.\n` +
+        `Single-turn Tool Use only handles one round — we'll solve multi-step chaining with an Agent Loop in Level 5!`;
+
+      conversationHistory.push({
+        role: "assistant",
+        content: limitMessage
+      });
+
+      return limitMessage;
+    }
+
+    conversationHistory.push({
+      role: "assistant",
+      content: followUp.content
+    });
+
+    return extractText(followUp.content) || "No text response received.";
   }
 
-  // 4. Extract Claude's normal text response when no tool was needed
-  const textBlock = response.content.find(
-    (block): block is Anthropic.TextBlock => block.type === "text"
-  );
-
-  const assistantResponse =
-    textBlock?.text ?? "No text response received.";
-
-  // 5. Add assistant response to history
+  // 5. Normal text response when no tool was needed
   conversationHistory.push({
     role: "assistant",
     content: response.content
   });
 
-  return assistantResponse;
+  return extractText(response.content) || "No text response received.";
 }
 
 async function main() {
@@ -94,7 +140,7 @@ async function main() {
     output: stdout
   });
 
-  console.log("\n=== Conversational AI Agent (Level 3: Tools) ===");
+  console.log("\n=== Conversational AI Agent (Level 4: Tool Use) ===");
   console.log(`Loaded ${tools.length} tool(s): ${tools.map(t => t.name).join(", ")}`);
   console.log("Type 'exit' to quit.\n");
 
